@@ -5,11 +5,15 @@
 mod tray;
 
 use chrono::{DateTime, Local};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoop};
 use themeswitcher2::{controller, cursor, location, settings, sun, theme, ENGINE_STATE, RESOLVED_LATLON, SNOOZE_UNTIL};
 use tray_icon::menu::MenuEvent;
+
+// 定位后台重试的在途标记(避免心跳里重复起线程)
+static LOC_RETRYING: AtomicBool = AtomicBool::new(false);
 
 // 单实例守卫: 控制接口端口被占 = 已有引擎在跑。
 // 没有它的话第二个实例会在建托盘/事件循环时 panic, release 下 panic=abort 直接崩(0xc0000409),
@@ -36,9 +40,9 @@ fn main() {
     cursor::capture_active_cursor();
     let mut current_light = theme::sync_current_theme();
 
-    // 定位优先级: 坐标 > 地名(联网解析一次) > IP 自动(联网一次)
+    // 定位优先级: 坐标 > 地名(联网解析) > IP 自动(直连) > 上次成功的缓存
     let s = settings::get();
-    let latlon = resolve_latlon(&s.location);
+    let mut latlon = resolve_latlon(&s.location);
     *RESOLVED_LATLON.lock().unwrap() = latlon.clone();
     drop(s);
 
@@ -70,6 +74,8 @@ fn main() {
     let mut last_text = String::new();
     // 最近一次真正写主题的时刻: 偏差纠正的节流基准, 避免与用户操作来回拉锯
     let mut last_set = Instant::now();
+    // 定位重试的节流基准
+    let mut last_loc_try = Instant::now();
 
     event_loop.run(move |event, _, control_flow| {
         // 1 秒心跳
@@ -136,6 +142,27 @@ fn main() {
         }
 
         let s = settings::get();
+
+        // 定位为空(启动时联网失败) -> 后台重试; 成功则重新计算日出日落
+        if latlon.trim().is_empty() {
+            let cached = RESOLVED_LATLON.lock().unwrap().clone();
+            if !cached.trim().is_empty() {
+                latlon = cached;
+                next = None;
+            } else if last_loc_try.elapsed() >= Duration::from_secs(120)
+                && !LOC_RETRYING.swap(true, Ordering::SeqCst)
+            {
+                last_loc_try = Instant::now();
+                let loc = s.location.clone();
+                std::thread::spawn(move || {
+                    let got = resolve_latlon(&loc);
+                    if !got.trim().is_empty() {
+                        *RESOLVED_LATLON.lock().unwrap() = got;
+                    }
+                    LOC_RETRYING.store(false, Ordering::SeqCst);
+                });
+            }
+        }
 
         // 计算下次切换时刻
         if next.is_none() {
@@ -216,11 +243,36 @@ fn main() {
 
 fn resolve_latlon(loc: &str) -> String {
     let t = loc.trim();
-    if t.is_empty() {
-        return location::detect_location().unwrap_or_default();
+    let resolved = if t.is_empty() {
+        location::detect_location().unwrap_or_default()
+    } else if t.split(',').count() == 2 && t.split(',').all(|p| p.trim().parse::<f64>().is_ok()) {
+        t.to_string()
+    } else {
+        location::geocode(t).unwrap_or_default()
+    };
+    // 失败时回落到上次成功的坐标, 避免重装/断网后日出日落整块消失
+    if resolved.trim().is_empty() {
+        read_location_cache()
+    } else {
+        write_location_cache(&resolved);
+        resolved
     }
-    if t.split(',').count() == 2 && t.split(',').all(|p| p.trim().parse::<f64>().is_ok()) {
-        return t.to_string();
+}
+
+fn location_cache_path() -> Option<std::path::PathBuf> {
+    settings::config_path().parent().map(|p| p.join("location.cache"))
+}
+
+fn read_location_cache() -> String {
+    location_cache_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.split(',').count() == 2)
+        .unwrap_or_default()
+}
+
+fn write_location_cache(latlon: &str) {
+    if let Some(p) = location_cache_path() {
+        let _ = std::fs::write(p, latlon);
     }
-    location::geocode(t).unwrap_or_default()
 }
