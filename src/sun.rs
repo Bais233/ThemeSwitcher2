@@ -49,14 +49,25 @@ fn compute_sun_event_local(latlon: &str, sunrise: bool, date: NaiveDate) -> Opti
     let utc_ndt: NaiveDateTime =
         date.and_hms_opt(0, 0, 0)? + chrono::Duration::minutes((ut_hours * 60.0).round() as i64);
     let dt_utc = DateTime::<Utc>::from_naive_utc_and_offset(utc_ndt, Utc);
-    // 东经日落会算出负的大 ut_hours, 锚定后回退一天(如哈尔滨 16:03 算成前一日, HH:MM 相同极难察觉),
-    // 导致 next_event 跳到次日日出、当天日落漏切。本地日期不匹配时 +24h 校正。
-    // ponytail: 只校正"回退一天"; 极圈/极端偏移不在覆盖范围
-    let dt_local = dt_utc.with_timezone(&Local);
-    Some(if dt_local.date_naive() == date {
-        dt_local
-    } else {
-        (dt_utc + chrono::Duration::hours(24)).with_timezone(&Local)
+    // 自选城市可能位于另一时区。按电脑的本地日历对齐，前一天和后一天都要校正。
+    let local = dt_utc.with_timezone(&Local);
+    let correction = date.signed_duration_since(local.date_naive());
+    Some((dt_utc + correction).with_timezone(&Local))
+}
+
+// 按电脑时间排列事件。远处城市可能先日落后日出，用户偏移也可能把事件推到相邻日期。
+fn events(
+    latlon: &str,
+    rise_off: i64,
+    set_off: i64,
+    date: NaiveDate,
+) -> impl Iterator<Item = (DateTime<Local>, bool)> + '_ {
+    (-1..=1).flat_map(move |day| {
+        let target = date + chrono::Duration::days(day);
+        [(true, rise_off), (false, set_off)].into_iter().filter_map(move |(light, offset)| {
+            let time = compute_sun_event_local(latlon, light, target)?;
+            Some((time + chrono::Duration::minutes(offset), light))
+        })
     })
 }
 
@@ -66,35 +77,17 @@ pub fn next_event(
     set_off: i64,
     now: DateTime<Local>,
 ) -> Result<(DateTime<Local>, bool), String> {
-    for day in 0..=1i64 {
-        let rise = get_sun_event(latlon, true, day)
-            .ok()
-            .map(|t| t + chrono::Duration::minutes(rise_off));
-        let set = get_sun_event(latlon, false, day)
-            .ok()
-            .map(|t| t + chrono::Duration::minutes(set_off));
-        if rise.is_none() && set.is_none() {
-            break;
-        }
-        if let Some(r) = rise {
-            if now < r {
-                return Ok((r, true));
-            }
-        }
-        if let Some(s) = set {
-            if now < s {
-                return Ok((s, false));
-            }
-        }
-    }
-    Err("no sun data".into())
+    events(latlon, rise_off, set_off, now.date_naive())
+        .filter(|(time, _)| *time > now)
+        .min_by_key(|(time, _)| *time)
+        .ok_or_else(|| "no sun data".into())
 }
 
-// 当前时刻应处的模式: 日出(含偏移)后到日落(含偏移)前 = 浅色, 其余 = 深色
 pub fn current_light_for(latlon: &str, rise_off: i64, set_off: i64, now: DateTime<Local>) -> Option<bool> {
-    let rise = get_sun_event(latlon, true, 0).ok()? + chrono::Duration::minutes(rise_off);
-    let set = get_sun_event(latlon, false, 0).ok()? + chrono::Duration::minutes(set_off);
-    Some(now >= rise && now < set)
+    events(latlon, rise_off, set_off, now.date_naive())
+        .filter(|(time, _)| *time <= now)
+        .max_by_key(|(time, _)| *time)
+        .map(|(_, light)| light)
 }
 
 fn sin_d(deg: f64) -> f64 {
@@ -136,5 +129,23 @@ mod tests {
     fn sunrise_lands_on_target_local_date() {
         let t = get_sun_event("45.75,126.65", true, 0).unwrap();
         assert_eq!(t.date_naive(), Local::now().date_naive());
+    }
+    #[test]
+    fn remote_city_can_have_sunset_before_sunrise_on_the_computer() {
+        use chrono::TimeZone;
+        let start = Local.with_ymd_and_hms(2026, 1, 15, 0, 0, 0).unwrap();
+        // 选择太阳正午在本机午夜附近的经度，测试不依赖开发机的时区。
+        let lon = (start.offset().local_minus_utc() as f64 / 240.0).rem_euclid(360.0) - 180.0;
+        let point = format!("0,{lon}");
+        let rise = compute_sun_event_local(&point, true, start.date_naive()).unwrap();
+        let set = compute_sun_event_local(&point, false, start.date_naive()).unwrap();
+        assert_eq!(start.date_naive(), rise.date_naive());
+        assert_eq!(start.date_naive(), set.date_naive());
+        assert!(set < rise);
+        assert_eq!(current_light_for(&point, 0, 0, start), Some(true));
+        assert_eq!(next_event(&point, 0, 0, start), Ok((set, false)));
+        assert_eq!(current_light_for(&point, 0, 0, set), Some(false));
+        assert_eq!(next_event(&point, 0, 0, set), Ok((rise, true)));
+        assert_eq!(current_light_for(&point, 0, 0, rise), Some(true));
     }
 }

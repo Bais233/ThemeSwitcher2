@@ -2,18 +2,15 @@
 // 共享核心在 lib.rs(仪表盘二进制 src/bin/ui.rs 复用); 本文件只管托盘与心跳
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod resolver;
 mod tray;
 
 use chrono::{DateTime, Local};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoop};
-use themeswitcher2::{controller, cursor, location, settings, sun, theme, ENGINE_STATE, RESOLVED_LATLON, SNOOZE_UNTIL};
+use themeswitcher2::{controller, cursor, settings, sun, theme, ENGINE_STATE, SNOOZE_UNTIL};
 use tray_icon::menu::MenuEvent;
-
-// 定位后台重试的在途标记(避免心跳里重复起线程)
-static LOC_RETRYING: AtomicBool = AtomicBool::new(false);
 
 // 单实例守卫: 控制接口端口被占 = 已有引擎在跑。
 // 没有它的话第二个实例会在建托盘/事件循环时 panic, release 下 panic=abort 直接崩(0xc0000409),
@@ -38,26 +35,18 @@ fn main() {
     }
     settings::init();
     cursor::capture_active_cursor();
-    let mut current_light = theme::sync_current_theme();
 
-    // 定位优先级: 坐标 > 地名(联网解析) > IP 自动(直连) > 上次成功的缓存
+    // 坐标立即生效，IP 和旧配置中的地名在后台解析，不阻塞托盘和设置界面。
     let s = settings::get();
-    let mut latlon = resolve_latlon(&s.location);
-    *RESOLVED_LATLON.lock().unwrap() = latlon.clone();
-    drop(s);
-
-    // 开机补课: 启动时先把主题对齐到当前时刻应有的状态
-    // (错过日出/日落才开机时, 也能立刻回到正确模式)
-    let s = settings::get();
+    let mut location = resolver::Resolver::new(&s.location);
     if let Some(should) = sun::current_light_for(
-        &latlon,
+        &location.point,
         s.sunrise_offset_min,
         s.sunset_offset_min,
         Local::now(),
     ) {
-        if should != current_light {
+        if should != theme::sync_current_theme() {
             theme::set_theme(should);
-            current_light = should;
         }
     }
 
@@ -74,8 +63,6 @@ fn main() {
     let mut last_text = String::new();
     // 最近一次真正写主题的时刻: 偏差纠正的节流基准, 避免与用户操作来回拉锯
     let mut last_set = Instant::now();
-    // 定位重试的节流基准
-    let mut last_loc_try = Instant::now();
 
     event_loop.run(move |event, _, control_flow| {
         // 1 秒心跳
@@ -95,12 +82,10 @@ fn main() {
         while let Ok(ev) = menu_rx.try_recv() {
             if ev.id() == m.to_light.id() {
                 theme::set_theme(true);
-                current_light = true;
                 next = None;
                 last_set = Instant::now();
             } else if ev.id() == m.to_dark.id() {
                 theme::set_theme(false);
-                current_light = false;
                 next = None;
                 last_set = Instant::now();
             } else if ev.id() == m.autostart.id() {
@@ -109,7 +94,7 @@ fn main() {
                 let mut s = settings::get();
                 s.autostart = on;
                 settings::set(s.clone());
-                settings::save(&s);
+                let _ = settings::save(&s);
             } else if ev.id() == m.settings_ui.id() {
                 // 启动自身 --ui 模式(独立进程)
                 if let Ok(exe) = std::env::current_exe() {
@@ -133,7 +118,7 @@ fn main() {
 
         // 配置文件热重载(别的编辑器改了 ini 也能跟上); UI 的 reload 请求也在这里消费
         let mt = settings::timestamp();
-        if mt != last_cfg || controller::consume_reload() {
+        if controller::consume_reload() || mt != last_cfg {
             last_cfg = mt;
             settings::set(settings::load());
             cursor::invalidate_pack_cache(); // 装了新指针包后重扫, 不必重启程序
@@ -143,34 +128,16 @@ fn main() {
 
         let s = settings::get();
 
-        // 定位为空(启动时联网失败) -> 后台重试; 成功则重新计算日出日落
-        if latlon.trim().is_empty() {
-            let cached = RESOLVED_LATLON.lock().unwrap().clone();
-            if !cached.trim().is_empty() {
-                latlon = cached;
-                next = None;
-            } else if last_loc_try.elapsed() >= Duration::from_secs(120)
-                && !LOC_RETRYING.swap(true, Ordering::SeqCst)
-            {
-                last_loc_try = Instant::now();
-                let loc = s.location.clone();
-                std::thread::spawn(move || {
-                    let got = resolve_latlon(&loc);
-                    if !got.trim().is_empty() {
-                        *RESOLVED_LATLON.lock().unwrap() = got;
-                    }
-                    LOC_RETRYING.store(false, Ordering::SeqCst);
-                });
-            }
+        let location_changed = location.update(&s.location);
+        if location_changed {
+            next = None;
         }
 
-        // 计算下次切换时刻
-        if next.is_none() {
-            next = Some(match sun::next_event(&latlon, s.sunrise_offset_min, s.sunset_offset_min, now)
-            {
-                Ok(v) => v,
-                Err(_) => (now + chrono::Duration::minutes(30), false), // 拿不到数据: 30 分钟后重试
-            });
+        // 没有有效日出日落时暂停计划，避免把失败重试当作一次切深色的事件。
+        if next.is_none() && !location.point.is_empty() {
+            next = sun::next_event(
+                &location.point, s.sunrise_offset_min, s.sunset_offset_min, now,
+            ).ok();
         }
 
         // 到点切换(推迟中跳过: 错过的事件留在 next 里, 推迟到期后下一秒补课对齐)
@@ -188,23 +155,24 @@ fn main() {
         if let Some((when, light)) = next {
             if now >= when && !snoozing {
                 theme::set_theme(light);
-                current_light = light;
                 next = None;
                 last_set = Instant::now();
             }
         }
 
         // 跟随用户在系统设置里的手动修改
-        current_light = theme::sync_current_theme();
+        let mut current_light = theme::sync_current_theme();
 
         // 持续校验: 当前主题与此刻应有的不符(手动改动/外部程序/休眠恢复)时纠正。
         // 到点切换只是"事件驱动", 光靠它会让错误状态一直持续到下一个日出/日落。
         // 5 秒节流避免与用户操作来回抖动; 推迟期间完全不动。
         if !snoozing {
             if let Some(should) =
-                sun::current_light_for(&latlon, s.sunrise_offset_min, s.sunset_offset_min, now)
+                sun::current_light_for(&location.point, s.sunrise_offset_min, s.sunset_offset_min, now)
             {
-                if should != current_light && last_set.elapsed() >= Duration::from_secs(5) {
+                if should != current_light
+                    && (location_changed || last_set.elapsed() >= Duration::from_secs(5))
+                {
                     theme::set_theme(should);
                     current_light = should;
                     last_set = Instant::now();
@@ -237,42 +205,9 @@ fn main() {
             light: current_light,
             next_when,
             next_light,
+            location_resolved: location.point.clone(),
+            location_error: location.error.clone(),
+            using_cache: location.using_cache(),
         };
     });
-}
-
-fn resolve_latlon(loc: &str) -> String {
-    let t = loc.trim();
-    let resolved = if t.is_empty() {
-        location::detect_location().unwrap_or_default()
-    } else if t.split(',').count() == 2 && t.split(',').all(|p| p.trim().parse::<f64>().is_ok()) {
-        t.to_string()
-    } else {
-        location::geocode(t).unwrap_or_default()
-    };
-    // 失败时回落到上次成功的坐标, 避免重装/断网后日出日落整块消失
-    if resolved.trim().is_empty() {
-        read_location_cache()
-    } else {
-        write_location_cache(&resolved);
-        resolved
-    }
-}
-
-fn location_cache_path() -> Option<std::path::PathBuf> {
-    settings::config_path().parent().map(|p| p.join("location.cache"))
-}
-
-fn read_location_cache() -> String {
-    location_cache_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.split(',').count() == 2)
-        .unwrap_or_default()
-}
-
-fn write_location_cache(latlon: &str) {
-    if let Some(p) = location_cache_path() {
-        let _ = std::fs::write(p, latlon);
-    }
 }

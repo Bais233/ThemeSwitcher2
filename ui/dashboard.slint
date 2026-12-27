@@ -1,15 +1,31 @@
 // dashboard.slint — ThemeSwitcher2 简单设置界面(标准控件版)
-import { ComboBox, Button, Switch, GroupBox, SpinBox } from "std-widgets.slint";
+import { ComboBox, Button, Switch, GroupBox, SpinBox, LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct LocationChoice {
+    name: string,
+    point: string,
+}
 
 export component Dashboard inherits Window {
     title: "ThemeSwitcher2";
-    preferred-width: 520px;
+    preferred-width: 560px;
+    min-width: 510px;
     preferred-height: 700px;
+    min-height: 390px;
 
     in property <bool> light;
     in property <string> next-when;
     in property <bool> next-light;
     in property <string> loc;
+    in property <bool> loc-ready;
+    in-out property <int> loc-mode;
+    in-out property <string> loc-input;
+    in property <bool> loc-dirty;
+    in property <bool> loc-busy;
+    in property <bool> loc-search;
+    in property <string> loc-error;
+    in property <[LocationChoice]> loc-choices;
+    private property <bool> can-apply: loc-ready && !(loc-search && loc-busy) && loc-choices.length == 0;
     in property <string> sunrise-t;
     in property <string> sunset-t;
     in property <bool> engine-ok;
@@ -30,6 +46,9 @@ export component Dashboard inherits Window {
     in property <string> snooze-remain-min;
 
     callback to-light-clicked();
+    callback location-edited();
+    callback apply-location();
+    callback pick-location(string, string);
     callback to-dark-clicked();
     callback apps-toggled();
     callback system-toggled();
@@ -57,15 +76,15 @@ export component Dashboard inherits Window {
             }
             Text {
                 text: engine-ok
-                    ? "当前: " + (light ? "浅色" : "深色") + " · 下次切换 " + (next-when == "" ? "--:--" : next-when) + " → " + (next-light ? "浅色" : "深色")
+                    ? "当前: " + (light ? "浅色" : "深色") + " · " + (next-when == "" ? "暂无切换时间" : "下次切换 " + next-when + " → " + (next-light ? "浅色" : "深色"))
                     : "引擎未响应";
                 vertical-alignment: center;
                 font-size: 14px;
             }
         }
         HorizontalLayout {
-            spacing: 20px;
-            Text { text: "定位: " + (loc == "" ? "定位失败，自动重试中…" : loc); font-size: 12px; color: (loc == "" ? #ef4444 : #888); vertical-alignment: center; }
+            spacing: 14px;
+            Text { text: "当前定位  " + (loc == "" ? "获取中…" : loc); font-size: 12px; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
             Text { text: "日出: " + (sunrise-t == "" ? "…" : sunrise-t); font-size: 12px; color: #888; vertical-alignment: center; }
             Text { text: "日落: " + (sunset-t == "" ? "…" : sunset-t); font-size: 12px; color: #888; vertical-alignment: center; }
         }
@@ -75,120 +94,187 @@ export component Dashboard inherits Window {
             Button { text: "切到深色"; clicked => { root.to-dark-clicked(); } }
         }
 
-        // ===== 主题 =====
-        GroupBox {
-            title: "主题";
+        ScrollView {
+            horizontal-scrollbar-policy: always-off;
             VerticalLayout {
+                padding-right: 12px;
                 spacing: 10px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "应用主题 (UWP / 资源管理器)"; vertical-alignment: center; width: 220px; }
-                    Switch { checked <=> root.sw-apps; toggled => { root.apps-toggled(); } }
-                }
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "系统主题 (任务栏 / 开始菜单)"; vertical-alignment: center; width: 220px; }
-                    Switch { checked <=> root.sw-system; toggled => { root.system-toggled(); } }
-                }
-            }
-        }
 
-        // ===== 调整 =====
-        GroupBox {
-            title: "调整";
-            HorizontalLayout {
-                spacing: 20px;
-                VerticalLayout {
-                    spacing: 2px;
-                    Text { text: "延迟切换（分钟）"; vertical-alignment: center; }
-                    Text { text: "正值推迟生效，负值表示提前"; font-size: 11px; color: #888; vertical-alignment: center; }
-                }
-                VerticalLayout {
-                    spacing: 2px;
-                    Text { text: "浅色"; font-size: 12px; color: #888; horizontal-alignment: center; }
-                    SpinBox { min-width: 90px; minimum: -720; maximum: 720; value <=> root.rise-off; changed value => { root.rise-changed(root.rise-off); } }
-                }
-                VerticalLayout {
-                    spacing: 2px;
-                    Text { text: "深色"; font-size: 12px; color: #888; horizontal-alignment: center; }
-                    SpinBox { min-width: 90px; minimum: -720; maximum: 720; value <=> root.set-off; changed value => { root.sunset-changed(root.set-off); } }
-                }
-            }
-        }
-
-        // ===== 推迟控制 =====
-        GroupBox {
-            title: "推迟控制";
-            VerticalLayout {
-                spacing: 10px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    ComboBox {
-                        min-width: 110px;
-                        model: ["15 分钟", "30 分钟", "1 小时", "2 小时", "4 小时", "8 小时"];
-                        current-index <=> root.snooze-idx;
-                        selected => { root.snooze-dur-changed(self.current-index); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    Text {
-                        text: root.snooze-active ? "推迟中" : "未推迟";
-                        vertical-alignment: center;
-                        color: root.snooze-active ? #f59e0b : #888;
-                    }
-                    Switch { toggled => { root.snooze-toggled(self.checked); } checked: root.snooze-active; }
-                }
-                Text {
-                    text: root.snooze-active
-                        ? "生效的推迟: 至 " + root.snooze-until + "（剩 " + root.snooze-remain-min + " 分钟）期间不自动切换"
-                        : "生效的推迟: 无 — 自动主题切换已启用";
-                    font-size: 12px;
-                    color: #888;
-                }
-            }
-        }
-
-        // ===== 指针 =====
-        GroupBox {
-            title: "鼠标指针";
-            VerticalLayout {
-                spacing: 10px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "浅色方案"; vertical-alignment: center; width: 100px; }
-                    ComboBox {
-                        min-width: 260px;
-                        model: root.schemes;
-                        current-index <=> root.light-idx;
-                        selected => { root.light-scheme-changed(self.current-index); }
+                GroupBox {
+                    title: "定位";
+                    VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ComboBox {
+                                width: 138px;
+                                enabled: root.loc-ready;
+                                model: ["IP 自动定位", "自选定位"];
+                                current-index <=> root.loc-mode;
+                                selected => {
+                                    root.location-edited();
+                                    if self.current-index == 0 { root.apply-location(); }
+                                }
+                            }
+                            if root.loc-mode == 0: Text {
+                                text: "根据当前网络位置计算日出和日落";
+                                vertical-alignment: center;
+                                font-size: 12px;
+                                horizontal-stretch: 1;
+                            }
+                            if root.loc-mode == 1: LineEdit {
+                                text <=> root.loc-input;
+                                placeholder-text: "城市名或纬度,经度";
+                                edited => { root.location-edited(); }
+                                accepted => { root.apply-location(); }
+                            }
+                            if root.loc-mode == 1: Button {
+                                text: root.loc-search ? (root.loc-busy ? "查找中…" : "查找") : "应用";
+                                enabled: root.loc-dirty && root.can-apply;
+                                clicked => { root.apply-location(); }
+                            }
+                        }
+                        if root.loc-mode == 1: Text {
+                            text: root.loc-choices.length > 0 ? "请选择地点，选中后自动保存  ·  © OpenStreetMap 贡献者"
+                                : root.loc-error != "" ? root.loc-error
+                                : root.loc-dirty ? "输入城市名后查找，或直接输入坐标，例如 39.90,116.40"
+                                : "使用已选坐标离线计算，时间按电脑所在时区显示";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            color: root.loc-error != "" ? #e05252 : #888;
+                        }
+                        for place in root.loc-choices: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: place.name;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "选用";
+                                clicked => { root.pick-location(place.name, place.point); }
+                            }
+                        }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "深色方案"; vertical-alignment: center; width: 100px; }
-                    ComboBox {
-                        min-width: 260px;
-                        model: root.schemes;
-                        current-index <=> root.dark-idx;
-                        selected => { root.dark-scheme-changed(self.current-index); }
+
+                // ===== 主题 =====
+                GroupBox {
+                    title: "主题";
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "应用主题 (UWP / 资源管理器)"; vertical-alignment: center; width: 220px; }
+                            Switch { checked <=> root.sw-apps; toggled => { root.apps-toggled(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "系统主题 (任务栏 / 开始菜单)"; vertical-alignment: center; width: 220px; }
+                            Switch { checked <=> root.sw-system; toggled => { root.system-toggled(); } }
+                        }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "跟随主题自动切换指针"; vertical-alignment: center; width: 220px; }
-                    Switch { checked <=> root.sw-cursor; toggled => { root.cursor-toggled(); } }
-                }
-            }
-        }
 
-        // ===== 通用 =====
-        GroupBox {
-            title: "通用";
-            VerticalLayout {
-                spacing: 10px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: "开机自启 (HKCU Run)"; vertical-alignment: center; width: 220px; }
-                    Switch { checked <=> root.sw-auto; toggled => { root.auto-toggled(); } }
+                // ===== 调整 =====
+                GroupBox {
+                    title: "调整";
+                    HorizontalLayout {
+                        spacing: 20px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "延迟切换（分钟）"; vertical-alignment: center; }
+                            Text { text: "正值推迟生效，负值表示提前"; font-size: 11px; color: #888; vertical-alignment: center; }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "浅色"; font-size: 12px; color: #888; horizontal-alignment: center; }
+                            SpinBox { min-width: 90px; minimum: -720; maximum: 720; value <=> root.rise-off; changed value => { root.rise-changed(root.rise-off); } }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text { text: "深色"; font-size: 12px; color: #888; horizontal-alignment: center; }
+                            SpinBox { min-width: 90px; minimum: -720; maximum: 720; value <=> root.set-off; changed value => { root.sunset-changed(root.set-off); } }
+                        }
+                    }
+                }
+
+                // ===== 推迟控制 =====
+                GroupBox {
+                    title: "推迟控制";
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            ComboBox {
+                                min-width: 110px;
+                                model: ["15 分钟", "30 分钟", "1 小时", "2 小时", "4 小时", "8 小时"];
+                                current-index <=> root.snooze-idx;
+                                selected => { root.snooze-dur-changed(self.current-index); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.snooze-active ? "推迟中" : "未推迟";
+                                vertical-alignment: center;
+                                color: root.snooze-active ? #f59e0b : #888;
+                            }
+                            Switch { toggled => { root.snooze-toggled(self.checked); } checked: root.snooze-active; }
+                        }
+                        Text {
+                            text: root.snooze-active
+                                ? "生效的推迟: 至 " + root.snooze-until + "（剩 " + root.snooze-remain-min + " 分钟）期间不自动切换"
+                                : "生效的推迟: 无 — 自动主题切换已启用";
+                            font-size: 12px;
+                            color: #888;
+                        }
+                    }
+                }
+
+                // ===== 指针 =====
+                GroupBox {
+                    title: "鼠标指针";
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "浅色方案"; vertical-alignment: center; width: 100px; }
+                            ComboBox {
+                                min-width: 260px;
+                                model: root.schemes;
+                                current-index <=> root.light-idx;
+                                selected => { root.light-scheme-changed(self.current-index); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "深色方案"; vertical-alignment: center; width: 100px; }
+                            ComboBox {
+                                min-width: 260px;
+                                model: root.schemes;
+                                current-index <=> root.dark-idx;
+                                selected => { root.dark-scheme-changed(self.current-index); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "跟随主题自动切换指针"; vertical-alignment: center; width: 220px; }
+                            Switch { checked <=> root.sw-cursor; toggled => { root.cursor-toggled(); } }
+                        }
+                    }
+                }
+
+                // ===== 通用 =====
+                GroupBox {
+                    title: "通用";
+                    VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: "开机自启 (HKCU Run)"; vertical-alignment: center; width: 220px; }
+                            Switch { checked <=> root.sw-auto; toggled => { root.auto-toggled(); } }
+                        }
+                    }
                 }
             }
         }
@@ -197,14 +283,14 @@ export component Dashboard inherits Window {
             spacing: 10px;
             Rectangle { horizontal-stretch: 1; }
             Text {
-                text: root.save-ok ? "已保存" : "保存失败，已写入配置文件";
+                text: root.save-ok ? "已保存" : "保存失败，请重试";
                 visible: root.save-flash;
                 color: root.save-ok ? #34d399 : #ef4444;
                 font-size: 12px;
                 vertical-alignment: center;
             }
             Button { text: "打开配置文件"; clicked => { root.open-config-clicked(); } }
-            Button { text: "保存"; primary: true; clicked => { root.save-clicked(); } }
+            Button { text: "保存"; primary: true; enabled: root.can-apply; clicked => { root.save-clicked(); } }
         }
     }
 }
