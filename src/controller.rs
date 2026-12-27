@@ -16,6 +16,9 @@ pub struct EngineStatus {
     pub light: bool,
     pub next_when: String, // "HH:MM", 空串 = 获取中
     pub next_light: bool,
+    pub location_resolved: String,
+    pub location_error: String,
+    pub using_cache: bool,
 }
 
 // UI/接口触发的重算请求, 心跳消费后清零
@@ -47,8 +50,7 @@ pub fn serve() {
         let (code, payload) = match (&method, url.as_str()) {
             (Method::Get, "/status") => {
                 let st = crate::ENGINE_STATE.read().unwrap().clone();
-                let s = settings::get();
-                let lat = latlon_of(&s);
+                let lat = st.location_resolved;
                 // 今日日出日落(本地 NOAA, 即算即用)
                 let (sunrise, sunset) = match crate::sun::get_sun_event(&lat, true, 0) {
                     Ok(t) => match crate::sun::get_sun_event(&lat, false, 0) {
@@ -76,6 +78,8 @@ pub fn serve() {
                         "nextWhen": st.next_when,
                         "nextLight": st.next_light,
                         "locationResolved": lat,
+                        "locationError": st.location_error,
+                        "usingCache": st.using_cache,
                         "sunrise": sunrise,
                         "sunset": sunset,
                         "snoozeActive": snoozing.unwrap_or(false),
@@ -91,13 +95,21 @@ pub fn serve() {
                 serde_json::to_string(&settings::get()).unwrap_or_default(),
             ),
             (Method::Post, "/settings") => match serde_json::from_str::<settings::Settings>(&body) {
+                Ok(new_s) if new_s.location_name.contains(char::is_control)
+                    || new_s.location.contains(char::is_control)
+                    || crate::location::parse(&new_s.location).is_err() =>
+                {
+                    (400, json!({ "ok": false, "error": "无效的定位设置" }).to_string())
+                }
+                Ok(new_s) if settings::save(&new_s).is_err() => {
+                    (500, json!({ "ok": false, "error": "无法写入配置文件" }).to_string())
+                }
                 Ok(new_s) => {
                     let old = settings::get();
                     if old.autostart != new_s.autostart {
                         theme::set_autostart(new_s.autostart);
                     }
-                    settings::set(new_s.clone());
-                    settings::save(&new_s);
+                    settings::set(new_s);
                     request_reload();
                     (200, json!({ "ok": true }).to_string())
                 }
@@ -143,14 +155,6 @@ pub fn serve() {
             .with_header(json_hdr.clone());
         let _ = request.respond(resp);
     }
-}
-
-fn latlon_of(s: &settings::Settings) -> String {
-    let t = s.location.trim();
-    if t.is_empty() {
-        return crate::RESOLVED_LATLON.lock().unwrap().clone();
-    }
-    t.to_string()
 }
 
 fn cursor_schemes_json() -> String {

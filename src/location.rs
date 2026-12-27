@@ -1,135 +1,217 @@
-// location.rs — IP 定位(ip-api.com, 备用 ipwho.is)与地名解析(Nominatim), 免费无 key
-//
-// 代理: 机器上若设了 HTTP(S)_PROXY 指向境外节点, ureq 会跟着走, IP 定位就会被识别成
-// 代理出口所在国家(例如日本) -> 日出日落全按错误城市算。所以 **IP 定位必须直连**。
-// 而 Nominatim 直连在国内常超时, **地名解析需要用代理**。两类请求分别选择。
+// IP 定位直连，避免把代理出口当作用户的位置。地名搜索允许使用系统代理。
+use serde::Deserialize;
+use std::time::Duration;
+
 const UA: &str = "ThemeSwitcher2/2.0 (github.com/Bais233/ThemeSwitcher2)";
-const PROXY_VARS: [&str; 6] = [
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-];
 
-fn do_get(url: &str) -> Result<String, String> {
-    let resp = ureq::get(url)
-        .set("User-Agent", UA)
-        .timeout(std::time::Duration::from_secs(10))
-        .call()
-        .map_err(|e| e.to_string())?;
-    resp.into_string().map_err(|e| e.to_string())
+#[derive(Debug, PartialEq)]
+pub enum Input {
+    Auto,
+    Coordinates(String),
+    Place(String),
 }
 
-// 走代理(沿用环境变量)
-pub fn http_get(url: &str) -> Result<String, String> {
-    do_get(url)
-}
-
-// 直连: 临时摘掉代理环境变量, 请求完立即恢复
-fn http_get_direct(url: &str) -> Result<String, String> {
-    let saved: Vec<(String, String)> = PROXY_VARS
-        .iter()
-        .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v)))
-        .collect();
-    for k in PROXY_VARS {
-        std::env::remove_var(k);
+// UI、配置热重载、网络结果及缓存共用同一套校验。中文逗号也可分隔坐标。
+pub fn parse(input: &str) -> Result<Input, &'static str> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Ok(Input::Auto);
     }
-    let r = do_get(url);
-    for (k, v) in saved {
-        std::env::set_var(k, v);
+    if value.contains(char::is_control) || value.chars().count() > 256 {
+        return Err("请缩短地名并去掉换行符");
     }
-    r
+    let normalized = value.replace('，', ",");
+    if let Some((lat, lon)) = normalized.split_once(',') {
+        if lat.trim().parse::<f64>().is_ok() || lon.trim().parse::<f64>().is_ok() {
+            return coordinates(lat, lon).map(Input::Coordinates);
+        }
+    }
+    if value.parse::<f64>().is_ok() || !value.chars().any(char::is_alphabetic) {
+        return Err("请输入城市名，或用逗号分隔纬度和经度");
+    }
+    Ok(Input::Place(value.to_owned()))
 }
 
-fn shorten(s: &str) -> String {
-    s.chars().take(120).collect()
+fn coordinates(lat: &str, lon: &str) -> Result<String, &'static str> {
+    let lat = lat.trim().parse::<f64>().map_err(|_| "纬度必须是数字")?;
+    let lon = lon.trim().parse::<f64>().map_err(|_| "经度必须是数字")?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("纬度范围为 -90 到 90，经度范围为 -180 到 180");
+    }
+    Ok(format!("{lat},{lon}"))
+}
+
+fn get(url: &str, use_proxy: bool) -> Result<String, String> {
+    // 各个请求独立设置代理，后台 IP 请求不会改动整个进程的环境变量。
+    let request = |proxy| {
+        ureq::AgentBuilder::new()
+            .try_proxy_from_env(proxy)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .get(url)
+            .set("User-Agent", UA)
+            .call()
+    };
+    let response = match request(use_proxy) {
+        // 仅在代理连接失败时切换到直连，不重复提交被服务端拒绝的查询。
+        Err(ureq::Error::Transport(_)) if use_proxy => request(false),
+        result => result,
+    }
+    .map_err(|e| e.to_string())?;
+    response.into_string().map_err(|e| e.to_string())
+}
+
+fn ip_point(body: &str) -> Option<String> {
+    let data: serde_json::Value = serde_json::from_str(body).ok()?;
+    let (lat, lon) = if data["status"] == "success" {
+        ("lat", "lon")
+    } else if data["success"] == true {
+        ("latitude", "longitude")
+    } else {
+        return None;
+    };
+    let value = |key: &str| {
+        data[key]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| data[key].to_string())
+    };
+    coordinates(&value(lat), &value(lon)).ok()
 }
 
 pub fn detect_location() -> Result<String, String> {
-    let mut errs: Vec<String> = Vec::new();
-
-    // 1) ip-api(直连)
-    match http_get_direct("http://ip-api.com/json/?fields=status,lat,lon") {
-        Ok(json) if json.contains("\"status\":\"success\"") => {
-            if let (Ok(lat), Ok(lon)) = (json_num(&json, "lat"), json_num(&json, "lon")) {
-                return Ok(format!("{},{}", lat, lon));
-            }
-            errs.push("ip-api: 缺少 lat/lon".into());
+    for url in [
+        "http://ip-api.com/json/?fields=status,lat,lon",
+        "https://ipwho.is/",
+    ] {
+        if let Some(point) = get(url, false).ok().and_then(|body| ip_point(&body)) {
+            return Ok(point);
         }
-        Ok(json) => errs.push(format!("ip-api: {}", shorten(&json))),
-        Err(e) => errs.push(format!("ip-api: {}", e)),
     }
-
-    // 2) ipwho.is(直连, 备用)
-    match http_get_direct("https://ipwho.is/") {
-        Ok(json) if json.contains("\"success\":true") => {
-            if let (Ok(lat), Ok(lon)) = (json_num(&json, "latitude"), json_num(&json, "longitude")) {
-                return Ok(format!("{},{}", lat, lon));
-            }
-            errs.push("ipwho.is: 缺少经纬度".into());
-        }
-        Ok(json) => errs.push(format!("ipwho.is: {}", shorten(&json))),
-        Err(e) => errs.push(format!("ipwho.is: {}", e)),
-    }
-
-    Err(errs.join("; "))
+    Err("IP 定位失败".into())
 }
 
-pub fn geocode(place: &str) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub name: String,
+    pub point: String,
+}
+
+#[derive(Deserialize)]
+struct SearchResult {
+    display_name: String,
+    lat: String,
+    lon: String,
+}
+
+fn parse_places(body: &str) -> Result<Vec<Place>, String> {
+    let rows: Vec<SearchResult> =
+        serde_json::from_str(body).map_err(|_| "地名服务返回异常，请稍后重试")?;
+    let mut places = Vec::new();
+    for row in rows {
+        let name = row.display_name.trim();
+        if name.is_empty() || name.contains(char::is_control) {
+            continue;
+        }
+        if let Ok(point) = coordinates(&row.lat, &row.lon) {
+            places.push(Place {
+                name: name.into(),
+                point,
+            });
+        }
+    }
+    if places.is_empty() {
+        return Err("未找到地点，请加上省市或输入纬度,经度".into());
+    }
+    Ok(places)
+}
+
+// 仅在用户提交地名或读取旧版地名配置时查询，不发送逐字输入。
+pub fn search(place: &str) -> Result<Vec<Place>, String> {
     let url = format!(
-        "https://nominatim.openstreetmap.org/search?format=json&limit=1&q={}",
+        "https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=zh-CN&q={}",
         urlencode(place)
     );
-    // 优先走代理(国内直连常超时), 代理不通时再试直连
-    let json = match http_get(&url) {
-        Ok(j) => j,
-        Err(_) => http_get_direct(&url)?,
-    };
-    if json.len() < 5 {
-        return Err(format!("place not found: {}", place));
-    }
-    Ok(format!("{},{}", json_num(&json, "lat")?, json_num(&json, "lon")?))
+    let body = get(&url, true).map_err(|_| "无法连接地名服务，请重试或直接输入坐标")?;
+    parse_places(&body)
 }
 
-// 极简 JSON 字段提取(兼容数字与带引号的字符串/日期), 移植自 C# 版 JsonNum
-pub fn json_num(json: &str, field: &str) -> Result<String, String> {
-    let pat = format!("\"{}\"", field);
-    let mut i = json.find(&pat).ok_or_else(|| format!("field not found: {}", field))?;
-    let bytes = json.as_bytes();
-    i += pat.len();
-    while i < bytes.len() && bytes[i] != b':' {
-        i += 1;
-    }
-    i += 1;
-    while i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b' ') {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric()
-            || bytes[i] == b'-'
-            || bytes[i] == b'.'
-            || bytes[i] == b'+'
-            || bytes[i] == b':')
-    {
-        i += 1;
-    }
-    let mut end = i;
-    while end > start && bytes[end - 1] == b'"' {
-        end -= 1;
-    }
-    Ok(json[start..end].to_string())
+// 兼容旧配置中直接填写的地名。
+pub fn geocode(place: &str) -> Result<String, String> {
+    search(place).map(|mut list| list.remove(0).point)
 }
 
 fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
             _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_ip_sources_accept_only_successful_valid_points() {
+        assert_eq!(
+            ip_point(r#"{"status":"success","lat":12.5,"lon":34}"#).as_deref(),
+            Some("12.5,34")
+        );
+        assert_eq!(
+            ip_point(r#"{"success":true,"latitude":"-4","longitude":"5"}"#).as_deref(),
+            Some("-4,5")
+        );
+        assert_eq!(ip_point(r#"{"status":"fail","lat":1,"lon":2}"#), None);
+        assert_eq!(
+            ip_point(r#"{"success":true,"latitude":45,"longitude":181}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn distinguishes_auto_places_and_offline_coordinates() {
+        assert_eq!(parse("  "), Ok(Input::Auto));
+        for name in ["哈尔滨", "Paris, France", "西安，陕西"] {
+            assert_eq!(parse(name), Ok(Input::Place(name.into())));
+        }
+        assert_eq!(
+            parse(" 39.90， 116.40 "),
+            Ok(Input::Coordinates("39.9,116.4".into()))
+        );
+        assert_eq!(parse("-90,180"), Ok(Input::Coordinates("-90,180".into())));
+        assert_eq!(parse("0,0"), Ok(Input::Coordinates("0,0".into())));
+    }
+
+    #[test]
+    fn invalid_coordinates_do_not_become_place_searches() {
+        for bad in [
+            "91,120", "0,-181", "NaN,0", "0,inf", "12,", "12", "22,3,4", "12,bad", "1 2", "a\nb",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn search_preserves_distinct_matches_and_filters_invalid_results() {
+        let rows = r#"[
+            {"lat":"12","lon":"34","display_name":"同名镇, 甲省"},
+            {"lat":"200","lon":"34","display_name":"超出范围"},
+            {"lat":"12","lon":"34","display_name":"错误\n内容"},
+            {"lat":"-10.5","lon":"0","display_name":"同名镇, 乙省"}
+        ]"#;
+        let places = parse_places(rows).unwrap();
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[0].point, "12,34");
+        assert_eq!(places[1].point, "-10.5,0");
+        assert_eq!(places[1].name, "同名镇, 乙省");
+        assert!(parse_places("[]").is_err());
+        assert!(parse_places("invalid").is_err());
+    }
 }

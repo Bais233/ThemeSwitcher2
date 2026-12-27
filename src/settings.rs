@@ -15,6 +15,8 @@ pub struct Settings {
     pub cursor_light_scheme: String,
     pub cursor_dark_scheme: String,
     pub location: String,
+    // 只用于显示。选中搜索结果后，Location 保存可离线使用的坐标。
+    pub location_name: String,
     pub autostart: bool,
     pub snooze_minutes: i64,
 }
@@ -30,6 +32,7 @@ impl Default for Settings {
             cursor_light_scheme: "(不修改)".into(),
             cursor_dark_scheme: "(不修改)".into(),
             location: String::new(),
+            location_name: String::new(),
             autostart: false,
             snooze_minutes: 15,
         }
@@ -46,10 +49,11 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load() -> Settings {
+    parse_ini(&fs::read_to_string(config_path()).unwrap_or_default())
+}
+
+fn parse_ini(text: &str) -> Settings {
     let mut s = Settings::default();
-    let Ok(text) = fs::read_to_string(config_path()) else {
-        return s;
-    };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let k = k.trim();
@@ -83,6 +87,7 @@ pub fn load() -> Settings {
                 }
             }
             "Location" => s.location = v.to_string(),
+            "LocationName" => s.location_name = v.to_string(),
             "Autostart" => {
                 if let Some(b) = parse_bool(v) {
                     s.autostart = b;
@@ -95,9 +100,13 @@ pub fn load() -> Settings {
     s
 }
 
-pub fn save(s: &Settings) {
-    let body = format!(
-        "SwitchApps={}\nSwitchSystem={}\nSunriseOffsetMin={}\nSunsetOffsetMin={}\nSwitchCursor={}\nCursorLightScheme={}\nCursorDarkScheme={}\nLocation={}\nAutostart={}\nSnoozeMinutes={}\n",
+pub fn save(s: &Settings) -> std::io::Result<()> {
+    fs::write(config_path(), to_ini(s))
+}
+
+fn to_ini(s: &Settings) -> String {
+    format!(
+        "SwitchApps={}\nSwitchSystem={}\nSunriseOffsetMin={}\nSunsetOffsetMin={}\nSwitchCursor={}\nCursorLightScheme={}\nCursorDarkScheme={}\nLocation={}\nLocationName={}\nAutostart={}\nSnoozeMinutes={}\n",
         s.switch_apps,
         s.switch_system,
         s.sunrise_offset_min,
@@ -106,10 +115,10 @@ pub fn save(s: &Settings) {
         s.cursor_light_scheme,
         s.cursor_dark_scheme,
         s.location,
+        s.location_name,
         s.autostart,
         s.snooze_minutes
-    );
-    let _ = fs::write(config_path(), body);
+    )
 }
 
 pub fn timestamp() -> SystemTime {
@@ -141,5 +150,26 @@ fn parse_bool(v: &str) -> Option<bool> {
         Some(false)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_round_trip_preserves_coordinates_label_and_other_settings() {
+        let mut settings = parse_ini("Location=哈尔滨\nSunsetOffsetMin=15\nSwitchApps=false\n");
+        assert_eq!(settings.location, "哈尔滨");
+        assert!(settings.location_name.is_empty());
+        settings.location = "45.75,126.65".into();
+        settings.location_name = "哈尔滨市, 黑龙江省, 中国".into();
+        let loaded = parse_ini(&to_ini(&settings));
+        assert_eq!(loaded.location, settings.location);
+        assert_eq!(loaded.location_name, settings.location_name);
+        assert_eq!(loaded.sunset_offset_min, 15);
+        assert!(!loaded.switch_apps);
+        assert!(parse_ini("Location=\n").location.is_empty());
+        assert!(parse_ini("").location.is_empty());
     }
 }
