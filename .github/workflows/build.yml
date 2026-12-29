@@ -36,6 +36,8 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
+          name: >-
+            ${{ github.ref_name == 'v2.1.0' && 'v2.1.0 | feat(location): 支持自选定位与离线坐标' || github.ref_name }}
           body: |
             ## 更新内容
 
