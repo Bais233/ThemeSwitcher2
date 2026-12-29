@@ -58,7 +58,7 @@
 
 ## 云端编译
 
-GitHub Actions 在每次 push 到 `main` 时用 `windows-latest` 做 release 编译,产物在 Actions artifact;打 `v*` tag 自动发 Release。
+推送到 `master` 或 `main` 时，GitHub Actions 会在 `windows-latest` 上编译发布版。也可手动触发构建，在 Actions 中下载产物。推送 `v*` 标签会自动发布 Release，附件仅含 `ThemeSwitcher2.exe`。
 
 ## License
 
